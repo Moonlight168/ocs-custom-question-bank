@@ -1,17 +1,14 @@
-# OCS 自定义题库 API 服务
+# OCS 自定义题库 API
 
-为 [OCSJS](https://github.com/ocsjs/ocsjs) 油猴刷题脚本提供高性能的自定义题库 API 服务，基于 FastAPI + OpenAI 兼容协议开发，**单模型直答**，覆盖单选 / 多选 / 判断 / 填空 / 简答全题型。
+![Question Bank API · FastAPI 与 OpenAI 兼容模型](./assets/readme-cover.svg)
 
-> 💡 **模型无关：** 通过 `base_url` 一键切换火山方舟豆包、DeepSeek、火山接入点或任何 OpenAI 兼容服务，无需改代码。
+这是给 [OCSJS](https://github.com/ocsjs/ocsjs) 用的自定义题库服务。OCSJS 把题目发给本地 FastAPI 服务，服务调用你配置的模型，再把结果转换成 OCSJS 可识别的格式。支持单选、多选、判断、填空和简答。
 
-## 功能特性
+**[快速开始](#快速开始)** · [接入 OCSJS](#ocsjs-对接配置) · [接口规范](#接口规范) · [切换模型](#模型服务商切换)
 
-- 🚀 **OCSJS 题库对接** - 兼容 `AnswererWrapper` 接口规范，开箱即用
-- 🤖 **OpenAI 兼容协议** - 一份代码接豆包 / DeepSeek / 火山接入点 / 其他厂商
-- 📝 **全题型覆盖** - 单选 / 多选 / 判断 / 填空 / 简答，每种题型独立 prompt 约束
-- 🧠 **深度思考** - 豆包 `reasoning_effort`（low / medium / high）
-- 📜 **生产级日志** - 控制台 + 文件双输出，按日轮转 30 天
-- 📦 **单文件打包** - 一行命令生成无依赖的 `.exe`（含隔离 venv，~25 MB）
+`OCSJS → FastAPI /search → OpenAI 兼容模型 → OCSJS 可识别的结果`
+
+本仓库是题库 API，不包含 OCSJS 扩展，也不内置题库或模型。模型输出可能有误，建议用来练习或自查。
 
 ## 快速开始
 
@@ -41,15 +38,15 @@ MODEL_NAME_GENERATOR=doubao-seed-1-6-flash-250828
 ### 3. 启动服务
 
 ```bash
-python run.py                  # 默认监听 0.0.0.0:8086
-python run.py --port 9000      # 自定义端口
-python run.py --host 127.0.0.1 # 仅本机访问
+python run.py --host 127.0.0.1               # 本机使用，端口 8086
+python run.py --host 127.0.0.1 --port 9000   # 指定其他端口
+python run.py                               # 默认监听 0.0.0.0:8086
 ```
 
 或开发模式（带热重载）：
 
 ```bash
-uvicorn src.server:app --host 0.0.0.0 --port 8086 --reload
+uvicorn src.server:app --host 127.0.0.1 --port 8086 --reload
 ```
 
 ## OCSJS 对接配置
@@ -61,6 +58,8 @@ uvicorn src.server:app --host 0.0.0.0 --port 8086 --reload
 - `type: "GM_xmlhttpRequest"` —— 跨 localhost 必须用油猴 API
 - `homepage` 指向 FastAPI 自动文档（`http://localhost:8086/docs`）
 - 油猴脚本头部 `@connect` 需包含 `localhost`，或安装 [OCS 全域名通用版](https://docs.ocsjs.com/docs/other/api#common-version)
+
+如果改了端口，请同步更新配置里的 `url` 和 `homepage`。API Key 放在服务端 `.env`，不要填入 OCSJS 配置。题目和选项会发送给配置的模型服务，请勿提交敏感内容。
 
 ### 支持的题型
 
@@ -151,7 +150,7 @@ scripts\package_project.bat
 2. 安装 `requirements.txt` + PyInstaller
 3. 用 venv 里的 PyInstaller 打包（产物干净，~25 MB）
 
-后续运行**复用 build/ 缓存**，通常 3–5 秒完成。
+后续构建可复用 `build/` 缓存。
 
 产物：`dist/DOUBAO_ASKED_QUICKLY.exe`
 
