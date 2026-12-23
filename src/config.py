@@ -1,9 +1,19 @@
 """配置文件 - 从 .env 加载模型与 API 配置"""
 
 import os
-from dotenv import load_dotenv
+import sys
+from pathlib import Path
+from dotenv import find_dotenv, load_dotenv
 
-load_dotenv()
+if getattr(sys, "frozen", False):
+    exe_dir = Path(sys.executable).resolve().parent
+    dotenv_path = next(
+        (path for path in (exe_dir / ".env", exe_dir.parent / ".env") if path.is_file()),
+        None,
+    )
+    load_dotenv(dotenv_path or find_dotenv(usecwd=True))
+else:
+    load_dotenv()
 
 # 生成模型 API Key（必填）
 ARK_API_KEY_GENERATOR = os.getenv("ARK_API_KEY_GENERATOR")

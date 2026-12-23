@@ -66,10 +66,10 @@ uvicorn src.server:app --host 127.0.0.1 --port 8086 --reload
 | 题型 | OCS `type` | 答案格式 |
 |------|-----------|---------|
 | 单选 | `single` | 一个大写字母，如 `A` |
-| 多选 | `multiple` | 多个字母用 `#` 分隔，如 `A#C` |
+| 多选 | `multiple` | 有选项时返回对应选项文本，通常用 `#` 分隔 |
 | 判断 | `judgement` | `对` / `错`（OCS 按词表匹配） |
-| 填空 | `completion` 或含 `__N__` / `（   ）` 占位符 | **多空用 `#` 分隔**，如 `北京#长城#故宫` |
-| 简答 | （OCS 不一定传 type） | 纯文本 |
+| 填空 | `completion`，或未指定题型且题干含 `__N__` / `（   ）` 等占位符 | **多空用 `#` 分隔**，如 `北京#长城#故宫` |
+| 简答 | `short`、无占位符的 `completion`，或未指定题型且无选项或占位符 | 保留段落和标点的纯文本 |
 
 > 多空答案中 `#` 是 OCS 默认分隔符（OCS 还会按 `===` `---` `###` `|` `;` `；` 优先级回退）。
 
@@ -80,8 +80,10 @@ uvicorn src.server:app --host 127.0.0.1 --port 8086 --reload
 | 参数 | 类型 | 必填 | 说明 |
 |------|------|------|------|
 | `title` | string | 是 | 题目内容（含 OCS 占位符） |
-| `type` | string | 否 | `single` / `multiple` / `judgement` / `completion`，缺省走启发式判断 |
+| `type` | string | 否 | `single` / `multiple` / `judgement` / `completion` / `short`，缺省根据题干和选项判断 |
 | `options` | string | 否 | 选项内容，OCS 用 `\n` 分隔 |
+
+OCS 可用 `HEAD /search` 或不带题干的 `GET /search` 探测连通性。两者均返回 HTTP 200，且不会调用模型。
 
 **成功响应：**
 
@@ -93,6 +95,8 @@ uvicorn src.server:app --host 127.0.0.1 --port 8086 --reload
   ]
 }
 ```
+
+简答和单空结果会附带 `"format": "text"`。题库配置将这类答案作为一个整体传给 OCS，保留换行和标点。
 
 **失败响应：**
 
@@ -114,7 +118,7 @@ curl "http://localhost:8086/search?title=什么是光合作用？&type=single&op
 |--------|----------------|-----------------------------|
 | 火山方舟（豆包） | `https://ark.cn-beijing.volces.com/api/v3` | `doubao-seed-1-6-flash-250828` |
 | 火山方舟（第三方接入点） | `https://ark.cn-beijing.volces.com/api/v3` | `ep-20240101xxxxxx-xxxxx` |
-| DeepSeek 官方 | `https://api.deepseek.com` | `deepseek-chat` / `deepseek-reasoner` |
+| DeepSeek 官方 | `https://api.deepseek.com` | `deepseek-flash` / `deepseek-v4-pro` |
 | 其他 OpenAI 兼容 | 厂商提供的 URL | 厂商模型名 |
 
 ## 项目结构

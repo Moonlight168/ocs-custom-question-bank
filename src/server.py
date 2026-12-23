@@ -1,218 +1,149 @@
-import os
 import json
-import re
 import logging
-from fastapi import FastAPI, Query
+import re
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from fastapi import FastAPI, Query, Response
 from fastapi.middleware.cors import CORSMiddleware
-from openai import OpenAI
+from openai import APIError, OpenAI
 
 from src.config import (
     ARK_API_KEY_GENERATOR,
-    MODEL_NAME_GENERATOR,
     ARK_BASE_URL,
-    LOG_LEVEL,
     ENABLE_THINKING,
+    LOG_LEVEL,
+    MODEL_NAME_GENERATOR,
+    SERVER_PORT,
     THINKING_EFFORT,
 )
 
-# ------------------------------------------------------------
-# 1. 初始化日志系统
-# ------------------------------------------------------------
-# 获取项目根目录（src 的父目录）
-BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-LOG_DIR = os.path.join(BASE_DIR, "logs")
-os.makedirs(LOG_DIR, exist_ok=True)
-LOG_FILE = os.path.join(LOG_DIR, "app.log")
-
+log_dir = Path(__file__).resolve().parents[1] / "logs"
+log_dir.mkdir(exist_ok=True)
 logging.basicConfig(
     level=getattr(logging, LOG_LEVEL.upper(), logging.DEBUG),
     format="%(asctime)s | %(levelname)-8s | %(message)s",
-    handlers=[
-        logging.StreamHandler(),  # 控制台输出
-        logging.FileHandler(LOG_FILE, mode="a", encoding="utf-8"),  # 文件输出
-    ],
+    handlers=[logging.StreamHandler(), logging.FileHandler(log_dir / "app.log", encoding="utf-8")],
 )
-# Third-party libs that spam DEBUG/INFO under a permissive root logger
-logging.getLogger("httpx").setLevel(logging.WARNING)
-logging.getLogger("httpcore").setLevel(logging.WARNING)
+for library in ("httpx", "httpcore", "urllib3", "uvicorn.access"):
+    logging.getLogger(library).setLevel(logging.WARNING)
 logging.getLogger("openai").setLevel(logging.INFO)
-logging.getLogger("urllib3").setLevel(logging.WARNING)
-# uvicorn has its own access log; silence it (our own logger.info already logs requests)
-logging.getLogger("uvicorn.access").setLevel(logging.WARNING)
 logging.getLogger("uvicorn.error").setLevel(logging.INFO)
 logger = logging.getLogger("OCS-API")
 
-logger.info("🚀 日志系统已初始化")
+if not ARK_API_KEY_GENERATOR or not MODEL_NAME_GENERATOR:
+    raise ValueError("请在 .env 中设置 ARK_API_KEY_GENERATOR 和 MODEL_NAME_GENERATOR")
 
-# ------------------------------------------------------------
-# 2. 启动校验
-# ------------------------------------------------------------
-if not ARK_API_KEY_GENERATOR:
-    logger.critical("❌ ARK_API_KEY_GENERATOR 未配置（请在 .env 中设置）")
-    raise ValueError("缺少 ARK_API_KEY_GENERATOR")
+logger.info(
+    "模型：%s，服务商：%s，深度思考：%s",
+    MODEL_NAME_GENERATOR,
+    urlsplit(ARK_BASE_URL).hostname,
+    THINKING_EFFORT if ENABLE_THINKING else "关闭",
+)
+client_generator = OpenAI(
+    api_key=ARK_API_KEY_GENERATOR, base_url=ARK_BASE_URL, timeout=50.0, max_retries=0
+)
 
-if not MODEL_NAME_GENERATOR:
-    logger.critical("❌ MODEL_NAME_GENERATOR 未配置（请在 .env 中设置）")
-    raise ValueError("缺少 MODEL_NAME_GENERATOR")
+BLANK_PATTERN = re.compile(r"_+\d+_+|_{3,}|（\s*）|\(\s*\)")
+OPTION_PREFIX = re.compile(r"^[A-Z][.．、:：)）]\s*", re.IGNORECASE)
 
-logger.info(f"✅ 生成模型：{MODEL_NAME_GENERATOR}")
-logger.info(f"✅ Base URL：{ARK_BASE_URL}")
-logger.info(f"✅ 深度思考：{'开启' if ENABLE_THINKING else '关闭'} (effort={THINKING_EFFORT})")
 
-# ------------------------------------------------------------
-# 3. 初始化 OpenAI 兼容客户端（火山方舟 / DeepSeek / 其他 OpenAI 协议服务）
-# ------------------------------------------------------------
-# 使用 OpenAI SDK + 火山方舟 base_url，火山方舟官方完全支持 OpenAI 兼容协议
-# - 豆包系列（doubao-*）: https://ark.cn-beijing.volces.com/api/v3
-# - DeepSeek 系列（deepseek-*）: https://ark.cn-beijing.volces.com/api/v3 (通过接入点 ep-xxx)
-# - DeepSeek 官方: https://api.deepseek.com
-# 好处：统一 /chat/completions 端点，第三方模型和豆包共用一套代码
-client_generator = OpenAI(api_key=ARK_API_KEY_GENERATOR, base_url=ARK_BASE_URL)
-logger.info("✅ OpenAI 兼容客户端初始化成功")
-
-# ------------------------------------------------------------
-# 4. 工具函数
-# ------------------------------------------------------------
-def normalize_options(options):
-    if not options:
-        return None
-
-    # 如果是字符串，尝试解析 JSON
+def normalize_options(options) -> list[str]:
     if isinstance(options, str):
+        if options.strip().lower() in {"", "undefined", "null"}:
+            return []
         try:
-            parsed = json.loads(options)
-            options = parsed
-        except:
-            # 普通换行分割
-            return [o.strip() for o in options.split("\n") if o.strip()]
-
-    # 如果是 dict
+            options = json.loads(options)
+        except json.JSONDecodeError:
+            pass
+        if isinstance(options, str):
+            options = options.splitlines()
     if isinstance(options, dict):
-        return [f"{k}. {v}" for k, v in options.items()]
-
-    # 如果是 list
+        options = [f"{key}. {value}" for key, value in options.items()]
     if isinstance(options, list):
-        return [str(o).strip() for o in options if str(o).strip()]
-
-    # 其他类型
-    return [str(options)]
+        return [str(option).strip() for option in options if option is not None and str(option).strip()]
+    return []
 
 
-def build_prompt(title: str, qtype: str, options=None) -> str:
-    """
-    精简版提示词生成函数，减少 tokens 消耗同时保持格式约束
-    """
-    # 多空题自动检测（兼容 OCS 4.0 前后两种占位符）：
-    #   - __1__ / __2__ 编号式（4.0+，会在内部拆成 2 段，需合并）
-    #   - ___ / ____    连续下划线式
-    #   - （   ） / (   )  中文/英文空白括号式（最常见，4.0 之前）
-    numbered = re.findall(r"__\d+__", title)
-    plain_underscores = re.findall(r"_{3,}", title)
-    blank_parens = re.findall(r"（\s*）|\(\s*\)", title)
-    blank_count = len(numbered) + len(plain_underscores) + len(blank_parens)
+def build_prompt(title: str, qtype: str, options: list[str], blank_count: int) -> str:
+    prompt = f"题：{title}\n"
+    if qtype in {"single", "multiple", "judgement"} and options:
+        labeled = [f"{chr(65 + i)}. {OPTION_PREFIX.sub('', option)}" for i, option in enumerate(options)]
+        prompt += "选项：\n" + "\n".join(labeled) + "\n"
 
-    # 基础信息（精简题型说明）
-    qtype_cn = (
-        "单选 (仅 1 个)" if qtype == "single" else
-        "多选 (可多个)" if qtype == "multiple" else
-        "判断 (A=对, B=错)" if qtype == "judgement" else
-        f"填空 (共 {blank_count} 空)" if blank_count >= 2 else
-        "单选 (仅 1 个)"
-    )
-    prompt = f"题：{title}\n型：{qtype_cn}\n"
-
-    # 优先级：多空填空 > 单空填空/简答 > 有 options 的单/多/判断
-    # 关键：填空题即使 OCS 把用户已填答案塞进 options（仅 "A"/"B" 这种字母垃圾），
-    # 也不能让 AI 误以为这是单选去选字母。
-    is_completion = qtype == "completion" or blank_count >= 2
-
-    if is_completion and blank_count >= 2:
-        # 多空填空：忽略 options
-        prompt += f"答：共 {blank_count} 个空，**用 # 分隔每个答案**（如 北京#长城#故宫），不要编号、不要标点、不要解释，按空出现的顺序输出"
-    elif is_completion and qtype == "completion":
-        # 显式 completion 但只有 1 个空 → 简洁文本
-        prompt += "答：简洁答案（≤50 字），无解释/符号"
-    elif options and isinstance(options, list) and options:
-        opts_text = "\n".join([f"{chr(65+i)}. {opt.strip()}" for i, opt in enumerate(options)])
-        prompt += f"选：\n{opts_text}\n"
-
-        # 核心规则（合并条目，用短句强化关键约束）
-        if qtype == "single":
-            prompt += "答：仅 1 个大写字母（如 A），无其他字符/文字"
-        elif qtype == "multiple":
-            prompt += "答：多选项大写字母用#分隔（如 A#C），无其他字符/文字"
-        elif qtype == "judgement":
-            prompt += "答：仅输出一个字 —— 「对」或「错」（全角中文），无其他字符/文字"
-        else:
-            prompt += "答：仅输出选项字母或简洁答案，无多余内容"
-    else:
-        # 简答题 / 无选项场景（压缩字数）
-        prompt += "答：简洁答案（≤50 字），无解释/符号"
-
-    return prompt
-
-
-def map_ai_answer_to_options(ai_answer: str, options: list[str]) -> str:
-    """
-    将 AI 返回的字母答案（如 "C#D"）映射到页面选项文字。
-
-    :param ai_answer: AI 返回的答案，可能是 "C#D", "A", 或 "B#C#D"
-    :param options: 页面选项文字列表，顺序对应 A/B/C/D
-    :return: 用 # 拼接的文本答案，例如 "聚合#组合"
-    """
-    if not ai_answer or not options:
-        return ai_answer  # 如果没有选项或答案，直接返回原始
-
-    # 支持多选，用 # 分隔
-    letters = [c for c in ai_answer.replace(" ", "").strip().lstrip("#").split("#") if c]
-    mapped = []
-    for letter in letters:
-        idx = ord(letter.upper()) - ord("A")
-        if 0 <= idx < len(options):
-            mapped.append(options[idx])
-        else:
-            # 超出范围，保留原值
-            mapped.append(letter)
-    return "#".join(mapped)
+    if qtype == "single" and options:
+        return prompt + "单选题。仅输出一个大写字母（如 A）。"
+    if qtype == "multiple" and options:
+        return prompt + "多选题。仅输出选项的大写字母，用 # 分隔（如 A#C）。"
+    if qtype == "judgement":
+        return prompt + "判断题。题干正确输出「对」，错误输出「错」。"
+    if qtype == "completion" and blank_count > 1:
+        return prompt + f"填空题，共 {blank_count} 空。按顺序用 # 分隔答案，无编号或解释。"
+    if qtype == "completion":
+        return prompt + "填空题。仅输出填空内容，保留答案所需的符号。"
+    if qtype == "short":
+        return prompt + "简答题。直接作答，覆盖题目要求的要点，按需分段或列点。"
+    return prompt + "直接给出简洁答案。"
 
 
 def call_model(client: OpenAI, model_name: str, prompt: str) -> str:
-    """调用单个模型生成答案，统一用 OpenAI 协议的 reasoning_effort 控制思考"""
+    provider = urlsplit(str(client.base_url)).hostname
     kwargs = {
         "model": model_name,
-        "messages": [{"role": "system", "content": prompt}],
-        "temperature": 0.0,
-        "max_tokens": 150,
-        "stop": ["。", "\n", ".", ","],
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": 4096 if ENABLE_THINKING else 512,
     }
+    if provider == "api.deepseek.com":
+        kwargs["extra_body"] = {"thinking": {"type": "enabled" if ENABLE_THINKING else "disabled"}}
     if ENABLE_THINKING:
         kwargs["reasoning_effort"] = THINKING_EFFORT
     completion = client.chat.completions.create(**kwargs)
-    return str(completion.choices[0].message.content).strip()
+    if not completion.choices:
+        raise ValueError("模型未返回候选答案")
+    choice = completion.choices[0]
+    answer = (choice.message.content or "").strip()
+    if choice.finish_reason != "stop" or not answer:
+        raise ValueError(f"模型未返回完整答案 ({choice.finish_reason})")
+    return answer
 
 
-# ------------------------------------------------------------
-# 5. 获取 AI 答案（单模型）
-# ------------------------------------------------------------
-def get_ai_answer(title: str, qtype: str, options=None):
-    prompt = build_prompt(title, qtype, options)
-    try:
-        logger.info(f"📝 模型 ({MODEL_NAME_GENERATOR}) 正在生成答案...")
-        answer = call_model(client_generator, MODEL_NAME_GENERATOR, prompt)
-        logger.info(f"   答案：{answer}")
-        if qtype == "multiple":
-            return map_ai_answer_to_options(answer, options)
-        return answer
-    except Exception as e:
-        logger.exception(f"模型调用失败：{title}")
-        raise
+def resolve_question_type(qtype: str, blank_count: int, options: list[str]) -> str:
+    qtype = qtype.strip().lower()
+    if qtype == "multi":
+        return "multiple"
+    if qtype == "completion" and blank_count == 0:
+        return "short"
+    if qtype in {"single", "multiple", "judgement", "completion", "short"}:
+        return qtype
+    if blank_count:
+        return "completion"
+    return "single" if options else "short"
 
 
-# ------------------------------------------------------------
-# 6. FastAPI 初始化
-# ------------------------------------------------------------
+def get_ai_answer(title: str, qtype: str, options: list[str], blank_count: int) -> str:
+    prompt = build_prompt(title, qtype, options, blank_count)
+    answer = call_model(client_generator, MODEL_NAME_GENERATOR, prompt)
+    if qtype in {"single", "multiple"} and options:
+        letters = re.sub(r"[\s#,，、]+", "", answer.strip(".。．").upper())
+        valid_letters = {chr(65 + i) for i in range(min(len(options), 26))}
+        if not letters or not set(letters) <= valid_letters or (qtype == "single" and len(letters) != 1):
+            raise ValueError("模型未返回有效选项")
+        if qtype == "single":
+            return letters
+        selected = [options[ord(letter) - ord("A")] for letter in sorted(set(letters))]
+        if any("#" in option or "===" in option for option in selected):
+            return json.dumps(selected, ensure_ascii=False)
+        return "#".join(selected)
+    if qtype == "completion" and blank_count > 1:
+        separator = r"#" if "#" in answer else r"\r?\n|[，、,|]"
+        parts = [part.strip() for part in re.split(separator, answer)]
+        if len(parts) != blank_count or not all(parts):
+            raise ValueError("模型返回的填空答案数量不符")
+        return "#".join(parts)
+    return answer
+
+
 app = FastAPI(title="OCS 自动答题 API 服务", description="支持 OCS 脚本 + AI 答题")
-
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -220,31 +151,39 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# ------------------------------------------------------------
-# 7. 接口定义
-# ------------------------------------------------------------
+
+@app.head("/search", include_in_schema=False)
+def probe_search():
+    return Response(status_code=200)
+
+
 @app.get("/search")
-async def search(
-    title: str = Query(..., description="题目内容（必填）"),
-    type: str = Query("single", description="题目类型（默认 single，可选 multi）"),
-    options: str = Query(None, description="题目选项（多选时用\n分隔）"),
+def search(
+    title: str = Query("", description="题目内容（搜题必填，连通性探测可省略）"),
+    type: str = Query("", description="题目类型（single / multiple / judgement / completion / short）"),
+    options: str | None = Query(None, description="以换行分隔的题目选项"),
 ):
-    logger.info(f"接收到查询：{title}")
-    logger.debug(f"选项标准化前：\n{options}")
-    opts = normalize_options(options)
-    logger.debug(f"选项标准化后：{opts}")
+    if not title.strip() or title.strip().lower() in {"undefined", "null"}:
+        return {"code": 0, "msg": "题目内容不能为空"}
 
     try:
-        answer = get_ai_answer(title, type, opts)
-        return {"code": 1, "results": [{"question": title, "answer": answer}]}
-    except Exception as e:
-        logger.error(f"获取答案失败：{title} → {e}")
-        return {"code": 0, "msg": "获取答案失败，请稍后重试"}
+        parsed_options = normalize_options(options)
+        blank_count = len(BLANK_PATTERN.findall(title))
+        qtype = resolve_question_type(type, blank_count, parsed_options)
+        answer = get_ai_answer(title, qtype, parsed_options, blank_count)
+        result = {"question": title, "answer": answer}
+        if qtype == "short" or (qtype == "completion" and blank_count == 1):
+            result["format"] = "text"
+        return {"code": 1, "results": [result]}
+    except APIError as exc:
+        logger.warning("模型请求失败：%s (HTTP %s)", exc.__class__.__name__, getattr(exc, "status_code", "-"))
+    except ValueError as exc:
+        logger.warning("获取答案失败：%s", exc)
+    return {"code": 0, "msg": "获取答案失败，请稍后重试"}
 
-# ------------------------------------------------------------
-# 8. 启动入口
-# ------------------------------------------------------------
+
 if __name__ == "__main__":
-    import uvicorn  # noqa: F401  (kept for dev: `python src/server.py`)
-    logger.info("🚀 FastAPI 服务启动中... 访问 http://localhost:8000/docs")
-    uvicorn.run(app, host="0.0.0.0", port=8000, reload=False, access_log=False)
+    import uvicorn
+
+    logger.info("FastAPI 服务启动中，访问 http://localhost:%s/docs", SERVER_PORT)
+    uvicorn.run(app, host="0.0.0.0", port=SERVER_PORT, reload=False, access_log=False)
